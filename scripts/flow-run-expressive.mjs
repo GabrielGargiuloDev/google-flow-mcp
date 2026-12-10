@@ -211,7 +211,10 @@ async function main() {
     if (!approved) break;
   }
 
-  // ---- Poll for finished video: network listener + Generated video thumbnail tile ----
+  // ---- Poll for finished video: baseline captured before submit; after submit,
+  // look for a new <video> src on the page, or click the Generated video
+  // thumbnail tile (the video only appears after the tile is opened in the
+  // detail view — proven in flow-generate-bean.mjs).
   const netUrls = new Set();
   page.on('response', (r) => {
     try {
@@ -223,35 +226,55 @@ async function main() {
     } catch {}
   });
 
+  // Capture baseline video srcs BEFORE the generation finishes.
+  const baselineVideos = new Set();
+  try {
+    baselineVideos.add(...await page.evaluate(() =>
+      Array.from(document.querySelectorAll('video'))
+        .map(v => v.src || v.currentSrc || '')
+        .filter(Boolean)
+    ));
+  } catch {}
+
   let videoUrl = null;
-  for (let tick = 0; tick < 60 && !videoUrl; tick++) {
+  const deadline = Date.now() + 8 * 60 * 1000;
+  while (Date.now() < deadline && !videoUrl) {
     await page.waitForTimeout(5000);
-    // Look for the "Generated video thumbnail" tile (its real size is small,
-    // e.g. 141x250, so do not filter on width/height here).
     try {
-      const tile = page.locator('img[alt="Generated video thumbnail"]').first();
-      if (await tile.isVisible().catch(() => false)) {
-        try { await tile.click({ force: true }); } catch {}
-        await page.waitForTimeout(5000);
-        const detail = await page.evaluate(() => {
-          const v = document.querySelector('video');
-          return v ? { src: v.src || v.currentSrc || '' } : null;
-        });
-        if (detail && detail.src) { videoUrl = detail.src; break; }
+      // 1. Check for a new <video> src on the page.
+      const current = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('video'))
+          .map(v => v.src || v.currentSrc || '')
+          .filter(Boolean)
+      );
+      for (const src of current) {
+        if (!baselineVideos.has(src) && src) { videoUrl = src; break; }
       }
-    } catch {}
-    // Fallback: any video-like response already seen on the network.
-    if (netUrls.size > 0 && videoUrl === null) {
-      // Try the most recent mp4-ish URL.
-      const urls = [...netUrls];
-      for (const u of urls) {
+      // 2. Try clicking the Generated video thumbnail tile if nothing new yet.
+      if (!videoUrl) {
         try {
-          const resp = await page.request.get(u, { timeout: 5000 });
-          if (resp.ok()) { videoUrl = u; break; }
+          const tile = page.locator('img[alt="Generated video thumbnail"]').first();
+          if (await tile.isVisible().catch(() => false)) {
+            await tile.click({ force: true });
+            await page.waitForTimeout(6000);
+            const afterTile = await page.evaluate(() =>
+              Array.from(document.querySelectorAll('video'))
+                .map(v => v.src || v.currentSrc || '')
+                .filter(Boolean)
+            );
+            for (const src of afterTile) {
+              if (!baselineVideos.has(src) && src) { videoUrl = src; break; }
+            }
+          }
         } catch {}
       }
-      if (videoUrl) break;
-    }
+      // 3. Fall back to network URLs seen after submit.
+      if (!videoUrl) {
+        for (const u of netUrls) {
+          if (!baselineVideos.has(u)) { videoUrl = u; break; }
+        }
+      }
+    } catch {}
   }
   if (!videoUrl) {
     console.error(JSON.stringify({ ok: false, provider: 'flow_executed', error: 'no video url found after polling', out_path: a.out_path }));
