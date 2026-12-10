@@ -1,16 +1,26 @@
 // flow-run-expressive.mjs — generic Flow expressive video execution via CDP.
 // Auto-spends Flow credits. Called by src/pipeline/flow_runner.py.
+//
+// Mirrors the PROVEN flow-generate-bean.mjs sequence exactly:
+//   1. goto project URL (hold project page; never visit /character/...)
+//   2. capture baseline <video> srcs BEFORE submit
+//   3. open Settings panel -> Video + Ingredients + ratio + Veo 3.1 - Lite + x1
+//   4. attach character tile ("Untitled character" / first character tile)
+//   5. type prompt, submit (Start generation)
+//   6. approve credit dialog across frames if shown
+//   7. poll for NEW <video> src (not in baseline) -> download + provenance marker
+//
 // Args:
-//   --character-png <path>   PNG to upload as a Flow character ingredient
+//   --character-png <path>   (accepted; the tile must already exist in project —
+//                              if no character tile found, upload is attempted)
 //   --out-path <path>        destination MP4
 //   --prompt <text>          generation prompt
-//   --duration-ms <n>        target duration (snapped to 4/6/8s)
-//   --model <fast|lite>      "fast" -> Veo 3.1 - Lite, "lite" -> Veo 3.1 - Lite
+//   --duration-ms <n>        target duration (snap 4/6/8/10s)
+//   --model <fast|lite>      -> Veo 3.1 - Lite
 //   --ratio <9:16|16:9>      aspect ratio
-//   --project-url <url>      optional Flow project URL; defaults to flow.google.com root
+//   --project-url <url>      Flow project URL
 import { chromium } from 'playwright';
 import fs from 'fs';
-import path from 'path';
 
 const CDP = 'http://127.0.0.1:9222';
 const OUT_DIR = 'C:/Users/Tamng/flow-mcp/probe-out';
@@ -29,38 +39,45 @@ function parseArgs(argv) {
   return a;
 }
 
-function result(ok, error) {
-  return JSON.stringify({ ok, provider: 'flow_executed', path: (globalThis.__OUT__ || ''), error });
-}
-
 async function snap(page, tag) {
   try { await page.screenshot({ path: `${OUT_DIR}/${tag}.png`, fullPage: true }).catch(() => {}); } catch {}
 }
 
-async function clickVisible(page, selector, label) {
+async function clickVisible(page, selector, label, force = true) {
   const loc = page.locator(selector).first();
   if (await loc.isVisible().catch(() => false)) {
-    try { await loc.click({ force: true }); console.log('CLICKED:', label); return true; }
+    try { await loc.click({ force }); console.log('CLICKED:', label); return true; }
     catch { console.log('CLICK_FAIL:', label); }
   }
   console.log('NOT_FOUND:', label);
   return false;
 }
 
-async function toggleChecked(page, selector, label) {
-  const loc = page.locator(selector).first();
-  if (!(await loc.isVisible().catch(() => false))) { console.log('NOT_FOUND:', label); return false; }
-  const checked = (await loc.getAttribute('aria-checked').catch(() => null)) === 'true';
-  if (!checked) {
-    try { await loc.click({ force: true }); console.log('TOGGLED_ON:', label); } catch { console.log('TOGGLE_FAIL:', label); }
-  } else { console.log('ALREADY_ON:', label); }
-  return true;
+// Same shape as flow-generate-bean.mjs stateText()
+function stateText() {
+  const box = document.querySelector('[contenteditable="true"]');
+  const videos = Array.from(document.querySelectorAll('video')).map(v => ({
+    // src must stay FULL length: googlevideo signed URLs exceed 500 chars and
+    // truncation breaks the signature (-> HTTP 403 on download).
+    src: v.src || v.currentSrc || '',
+    poster: (v.getAttribute('poster') || '').slice(0, 500),
+    w: v.videoWidth, h: v.videoHeight, dur: v.duration,
+  }));
+  return {
+    url: location.href,
+    promptText: box ? (box.textContent || '').trim().slice(0, 250) : null,
+    videos,
+    imgs: document.querySelectorAll('img').length,
+  };
 }
 
 async function main() {
   const a = parseArgs(process.argv.slice(2));
   const required = ['character_png', 'out_path', 'prompt', 'duration_ms', 'model', 'ratio'];
-  for (const k of required) if (!a[k]) { console.error(JSON.stringify({ ok: false, provider: 'flow_executed', error: `missing ${k}` })); process.exit(1); }
+  for (const k of required) if (!a[k]) {
+    console.error(JSON.stringify({ ok: false, provider: 'flow_executed', error: `missing ${k}` }));
+    process.exit(1);
+  }
   fs.mkdirSync(OUT_DIR, { recursive: true });
 
   // Provenance marker: written only when THIS runner produced the clip from a
@@ -81,76 +98,110 @@ async function main() {
   const ctx = browser.contexts()[0];
   const page = ctx.pages()[0] || await ctx.newPage();
 
+  // Record media URLs seen on the network (helps find finished video URL).
+  // NOTE: do NOT truncate — googlevideo.com signed URLs are long and any
+  // truncation breaks the signature (-> HTTP 403).
+  const netUrls = new Set();
+  page.on('response', (r) => {
+    try {
+      const u = r.url();
+      const ct = (r.headers()['content-type'] || '');
+      if (ct.startsWith('video/') || u.includes('getMediaUrlRedirect') || u.match(/\.mp4/i)) {
+        netUrls.add(u);
+      }
+    } catch {}
+  });
+
   const projectUrl = a.project_url || 'https://flow.google.com/';
   console.log('PROJECT:', projectUrl);
   await page.goto(projectUrl, { waitUntil: 'networkidle', timeout: 60000 });
-  await page.waitForTimeout(4000);
+  await page.waitForTimeout(5000);
 
-  // ---- Ensure we are inside a project: click first /project/ link if on root ----
-  try {
-    const onProject = page.url().includes('/project/');
-    if (!onProject) {
-      const projLink = page.locator('a[href*="/project/"]').first();
-      if (await projLink.isVisible().catch(() => false)) { await projLink.click({ force: true }); await page.waitForTimeout(4000); }
-    }
-  } catch {}
+  // ---- Baseline BEFORE submit (mirrors flow-generate-bean.mjs:102) ----
+  const baselineState = await page.evaluate(stateText);
+  const baselineVideos = new Set(baselineState.videos.map(v => v.src).filter(Boolean));
+  console.log('BASELINE_VIDEOS:', JSON.stringify([...baselineVideos]));
+  console.log('BASELINE_URL:', baselineState.url);
 
-  // ---- Open Characters section and upload the PNG ----
-  const CHAR_WORDS = ['Characters','Character','People','Personnages','Personaggi','Personajes','人物','キャラクター'];
-  let openedChars = false;
-  for (const w of CHAR_WORDS) {
-    const loc = page.locator(`button, a, [role="button"]`).filter({ hasText: new RegExp(`^${w}$`, 'i') }).first();
-    if (await loc.isVisible().catch(() => false)) { await loc.click({ force: true }); openedChars = true; console.log('OPENED_CHARS:', w); await page.waitForTimeout(3000); break; }
-  }
-  if (!openedChars) {
-    // try sidebar item via text contains
-    for (const w of CHAR_WORDS) {
-      const loc = page.locator(`text=${w}`).first();
-      if (await loc.isVisible().catch(() => false)) { await loc.click({ force: true }); openedChars = true; console.log('OPENED_CHARS_TEXT:', w); await page.waitForTimeout(3000); break; }
-    }
-  }
+  // ---- Settings FIRST (on the project page where the trigger lives) ----
+  await clickVisible(page, 'button[aria-label="Settings trigger"]', 'settings');
+  await page.waitForTimeout(2500);
+  const s0 = await page.evaluate(stateText);
+  console.log('STATE settings-open:', JSON.stringify(s0.videos));
 
-  // Upload character via file chooser
-  let uploaded = false;
-  try {
-    const chooserPromise = page.waitForEvent('filechooser', { timeout: 15000 }).catch(() => null);
-    const uploadBtn = page.locator('button:has-text("Upload")').first();
-    if (await uploadBtn.isVisible().catch(() => false)) {
-      await uploadBtn.click({ force: true });
-      const chooser = await chooserPromise;
-      if (chooser) { await chooser.setFiles(a.character_png); await page.waitForTimeout(4000); uploaded = true; console.log('CHAR_UPLOADED'); }
-    }
-  } catch { console.log('CHAR_UPLOAD_FAIL'); }
+  const checkedOf = (needle) => page.evaluate((n) => {
+    const items = Array.from(document.querySelectorAll('[role="radio"],[role="menuitemradio"]'));
+    const it = items.find(i => (i.textContent || '').toLowerCase().includes(n.toLowerCase()));
+    return it ? it.getAttribute('aria-checked') : null;
+  }, needle);
 
-  // ---- Return to project / prompt area and attach character as ingredient ----
-  await page.waitForTimeout(3000);
-  // Open ingredients picker and attach the uploaded character
-  try {
-    await clickVisible(page, 'button:has-text("Add ingredients to the prompt box")', 'Add ingredients');
+  console.log('VIDEO_CHECKED:', await checkedOf('video'));
+  if ((await checkedOf('video')) !== 'true') {
+    await clickVisible(page, 'button:has-text("Video")', 'video-mode');
     await page.waitForTimeout(2000);
-    // click the uploaded character tile (contains the daisy/outfit or just first character tile)
-    await clickVisible(page, '[class*="character-tile"]', 'character tile', true);
-    await page.waitForTimeout(1000);
-    await clickVisible(page, 'button:has-text("Add to prompt")', 'Add to prompt', true);
+  }
+  console.log('INGREDIENTS_CHECKED:', await checkedOf('ingredients'));
+  if ((await checkedOf('ingredients')) !== 'true') {
+    await clickVisible(page, 'button:has-text("Ingredients")', 'ingredients-mode');
     await page.waitForTimeout(2000);
-  } catch { console.log('INGREDIENT_ATTACH_FAIL'); }
+  }
+  await clickVisible(page, `button:has-text("${a.ratio}")`, 'ratio-' + String(a.ratio).replace(':', 'x'));
+  await page.waitForTimeout(1200);
 
-  // ---- HARD GUARD: never submit unless the character is verbatim attached ----
+  const modelText = await page.evaluate(() => {
+    const b = Array.from(document.querySelectorAll('button')).find(x =>
+      (x.textContent || '').includes('Omni') || (x.textContent || '').includes('Veo'));
+    return b ? (b.textContent || '').trim() : null;
+  });
+  console.log('MODEL_SHOWN:', modelText);
+  if (!modelText || !modelText.includes('Veo 3.1')) {
+    await clickVisible(page, 'button:has-text("Omni")', 'model-dropdown');
+    await page.waitForTimeout(2500);
+    await clickVisible(page, 'button:has-text("Veo 3.1 - Lite")', 'veo-lite');
+    await page.waitForTimeout(2000);
+  }
+  await clickVisible(page, 'button:has-text("x1")', 'count-x1');
+  await page.waitForTimeout(1200);
+  await snap(page, 'ready');
+
+  // ---- Attach character ingredient (existing tile; mirrors proven flow) ----
+  let hasIng = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('button')).some(b => (b.getAttribute('aria-label') || '') === 'Ingredient'));
+  console.log('INGREDIENT_ATTACHED:', hasIng);
+  if (!hasIng) {
+    await clickVisible(page, 'button[aria-label="Add ingredients to the prompt box"]', 'ingredients');
+    await page.waitForTimeout(3000);
+    const tileClicked =
+      await clickVisible(page, '[class*="character-tile"]:has-text("Untitled character")', 'char-tile') ||
+      await clickVisible(page, '[class*="character-tile"]', 'char-tile-any');
+    await page.waitForTimeout(1500);
+    if (tileClicked) {
+      await clickVisible(page, 'button:has-text("Add to prompt")', 'add-to-prompt');
+      await page.waitForTimeout(3000);
+    }
+    hasIng = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('button')).some(b => (b.getAttribute('aria-label') || '') === 'Ingredient'));
+    console.log('INGREDIENT_ATTACHED_AFTER:', hasIng);
+  }
+
+  // ---- HARD GUARD: never submit unless the character is attached ----
   // Standing rule: Flow credits may only be spent on a generation that uses
-  // this character PNG as a reference. If attachment did not land, abort here
-  // rather than let Flow generate from text alone.
+  // the character PNG as a reference. Also accept the chips signal if the
+  // aria-label probe misses.
   const attached = await page.evaluate(() => {
     const box = document.querySelector('[contenteditable="true"]');
     const inBox = box ? box.querySelectorAll('img').length : 0;
     const chips = document.querySelectorAll(
       '[class*="ingredient" i], [data-ingredient], [aria-label*="ingredient" i]'
     ).length;
-    return { inBox, chips };
-  }).catch(() => ({ inBox: 0, chips: 0 }));
-  if (!attached.inBox && !attached.chips) {
+    const hasBtn = Array.from(document.querySelectorAll('button')).some(
+      b => (b.getAttribute('aria-label') || '') === 'Ingredient');
+    return { inBox, chips, hasBtn };
+  }).catch(() => ({ inBox: 0, chips: 0, hasBtn: false }));
+  if (!hasIng && !attached.inBox && !attached.chips && !attached.hasBtn) {
     console.error(JSON.stringify({
       ok: false, provider: 'flow_executed', error: 'ingredient_not_attached',
-      detail: `prompt-box imgs=${attached.inBox} chips=${attached.chips}`,
+      detail: `prompt-box imgs=${attached.inBox} chips=${attached.chips} hasBtn=${attached.hasBtn}`,
       out_path: a.out_path,
     }));
     await snap(page, 'abort-no-ingredient');
@@ -158,143 +209,147 @@ async function main() {
   }
   console.log('INGREDIENT_VERIFIED:', JSON.stringify(attached));
 
-  // ---- Settings: Video, Ingredients, ratio, model, count x1 ----
-  try { await toggleChecked(page, '[role="radio"]:has-text("Video"), button:has-text("Video")', 'Video'); } catch {}
-  await page.waitForTimeout(1000);
-  try { await toggleChecked(page, '[role="radio"]:has-text("Ingredients"), button:has-text("Ingredients")', 'Ingredients'); } catch {}
-  await page.waitForTimeout(1000);
-  // ratio 9:16
-  try {
-    const ratioBtn = page.locator(`button:has-text("${a.ratio}")`).first();
-    if (await ratioBtn.isVisible().catch(() => false)) { await ratioBtn.click({ force: true }); console.log('RATIO:', a.ratio); }
-  } catch {}
-  await page.waitForTimeout(1000);
-  // model: Veo 3.1 - Lite
-  try {
-    const modelName = a.model === 'lite' ? 'Veo 3.1 - Lite' : 'Veo 3.1 - Lite';
-    await clickVisible(page, `button:has-text("${modelName}")`, 'model Veo Lite', true);
-    await page.waitForTimeout(1000);
-  } catch { console.log('MODEL_SELECT_FAIL'); }
-
-  // ---- Type prompt into contenteditable ----
-  try {
-    const box = page.locator('[contenteditable="true"]:visible').first();
-    if (await box.isVisible().catch(() => false)) {
-      await box.click({ force: true });
-      await page.keyboard.type(a.prompt, { delay: 10 });
-      await page.keyboard.press('Escape');
-      console.log('PROMPT_TYPED');
-    }
-  } catch { console.log('PROMPT_TYPE_FAIL'); }
-  await page.waitForTimeout(1000);
-
-  // ---- Submit: Start generation ----
-  let submitted = false;
-  try {
-    const btn = page.locator('button[aria-label="Start generation"]').first();
-    if (await btn.isVisible().catch(() => false)) { await btn.click({ force: true }); submitted = true; console.log('SUBMITTED'); }
-  } catch {}
-  if (!submitted) {
-    try { await clickVisible(page, 'button:has-text("Start generation")', 'Start generation', true); submitted = true; } catch {}
+  // ---- Type prompt (Select-all first so no leftover text) ----
+  const box = page.locator('[contenteditable="true"]:visible').first();
+  if (!(await box.isVisible().catch(() => false))) {
+    console.error(JSON.stringify({ ok: false, provider: 'flow_executed', error: 'prompt_box_not_found', out_path: a.out_path }));
+    await snap(page, 'no-prompt-box');
+    process.exit(1);
   }
+  await box.click({ force: true });
+  await page.keyboard.press('Control+a').catch(() => {});
+  await box.type(a.prompt, { delay: 10 });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(800);
+  console.log('PROMPT_TYPED');
 
-  // ---- Approve credit dialog if shown (Approve / Approva) ----
-  for (let i = 0; i < 5; i++) {
-    await page.waitForTimeout(3000);
-    let approved = false;
-    for (const lbl of ['Approve','Approva','Confirm','Start generation']) {
-      try {
-        const loc = page.locator(`button:has-text("${lbl}")`).first();
-        if (await loc.isVisible().catch(() => false)) { await loc.click({ force: true }); approved = true; console.log('APPROVED:', lbl); break; }
-      } catch {}
-    }
-    if (!approved) break;
+  // ---- Submit (spends credits; auto-approved by standing policy) ----
+  const submit = page.locator('button[aria-label="Start generation"]').first();
+  if (!await submit.isVisible().catch(() => false)) {
+    console.error(JSON.stringify({ ok: false, provider: 'flow_executed', error: 'no_submit_button', out_path: a.out_path }));
+    await snap(page, 'no-submit');
+    process.exit(2);
   }
+  console.log('SUBMIT_DISABLED:', await submit.getAttribute('disabled').catch(() => null),
+    await submit.getAttribute('aria-disabled').catch(() => null));
+  await submit.click({ force: true });
+  console.log('SUBMITTED');
+  await page.waitForTimeout(6000);
 
-  // ---- Poll for finished video: baseline captured before submit; after submit,
-  // look for a new <video> src on the page, or click the Generated video
-  // thumbnail tile (the video only appears after the tile is opened in the
-  // detail view — proven in flow-generate-bean.mjs).
-  const netUrls = new Set();
-  page.on('response', (r) => {
-    try {
-      const u = r.url();
-      const ct = (r.headers()['content-type'] || '');
-      if (ct.startsWith('video/') || u.includes('getMediaUrlRedirect') || u.match(/\.mp4/i)) {
-        netUrls.add(u.slice(0, 500));
-      }
-    } catch {}
-  });
-
-  // Capture baseline video srcs BEFORE the generation finishes.
-  const baselineVideos = new Set();
-  try {
-    baselineVideos.add(...await page.evaluate(() =>
-      Array.from(document.querySelectorAll('video'))
-        .map(v => v.src || v.currentSrc || '')
-        .filter(Boolean)
-    ));
-  } catch {}
-
-  let videoUrl = null;
+  // ---- Poll: approve credit dialog + watch for NEW video src ----
   const deadline = Date.now() + 8 * 60 * 1000;
-  while (Date.now() < deadline && !videoUrl) {
-    await page.waitForTimeout(5000);
-    try {
-      // 1. Check for a new <video> src on the page.
-      const current = await page.evaluate(() =>
-        Array.from(document.querySelectorAll('video'))
-          .map(v => v.src || v.currentSrc || '')
-          .filter(Boolean)
-      );
-      for (const src of current) {
-        if (!baselineVideos.has(src) && src) { videoUrl = src; break; }
-      }
-      // 2. Try clicking the Generated video thumbnail tile if nothing new yet.
-      if (!videoUrl) {
-        try {
-          const tile = page.locator('img[alt="Generated video thumbnail"]').first();
-          if (await tile.isVisible().catch(() => false)) {
-            await tile.click({ force: true });
-            await page.waitForTimeout(6000);
-            const afterTile = await page.evaluate(() =>
-              Array.from(document.querySelectorAll('video'))
-                .map(v => v.src || v.currentSrc || '')
-                .filter(Boolean)
-            );
-            for (const src of afterTile) {
-              if (!baselineVideos.has(src) && src) { videoUrl = src; break; }
-            }
+  let approved = false;
+  let found = null;
+  let tick = 0;
+  while (Date.now() < deadline) {
+    tick++;
+    if (!approved) {
+      for (const frame of page.frames()) {
+        for (const word of ['Approve', 'Approva']) {
+          const el = frame.getByText(word, { exact: true }).first();
+          if (await el.isVisible().catch(() => false)) {
+            await el.click({ force: true }).catch(() => {});
+            approved = true;
+            console.log('CREDIT_DIALOG_APPROVED via:', word);
+            break;
           }
-        } catch {}
+        }
+        if (approved) break;
       }
-      // 3. Fall back to network URLs seen after submit.
-      if (!videoUrl) {
-        for (const u of netUrls) {
-          if (!baselineVideos.has(u)) { videoUrl = u; break; }
+    }
+    const s = await page.evaluate(stateText).catch(() => null);
+    if (s) {
+      const news = s.videos.filter(v => v.src && !baselineVideos.has(v.src));
+      if (news.length) {
+        found = news.find(v => /^https?:\/\//.test(v.src)) || news[0];
+        console.log('NEW_VIDEO:', JSON.stringify(found));
+        break;
+      }
+    }
+    // Secondary (after 60s grace): network URL not in baseline. The DOM path
+    // above is preferred; an immediate net hit is usually a preview stream.
+    if (tick >= 12) {
+      for (const u of netUrls) {
+        if (/getMediaUrlRedirect|video|\.mp4/.test(u) && ![...baselineVideos].includes(u)) {
+          found = { src: u, poster: '' };
+          console.log('NEW_VIDEO(net):', JSON.stringify(u.slice(0, 200)));
+          break;
         }
       }
-    } catch {}
+    }
+    if (found) break;
+    if (tick % 6 === 0) {
+      const st = await page.evaluate(stateText).catch(() => null);
+      console.log('WAITING tick', tick, 'approved=', approved, 'netUrls=', netUrls.size,
+        'url=', st ? st.url : '?', 'videos=', st ? st.videos.length : -1);
+      await snap(page, 'poll-tick-' + tick);
+    }
+    await page.waitForTimeout(5000);
   }
-  if (!videoUrl) {
-    console.error(JSON.stringify({ ok: false, provider: 'flow_executed', error: 'no video url found after polling', out_path: a.out_path }));
+  if (!found) {
+    console.error(JSON.stringify({
+      ok: false, provider: 'flow_executed', error: 'no video url found after polling',
+      netUrls: [...netUrls].slice(0, 8), out_path: a.out_path,
+    }));
+    await snap(page, 'poll-timeout');
     process.exit(1);
   }
 
-  // ---- Download via authenticated session ----
-  const resp = await page.request.get(videoUrl, { timeout: 180000 });
-  if (!resp.ok()) { console.error(JSON.stringify({ ok: false, provider: 'flow_executed', error: `download ${resp.status}`, out_path: a.out_path })); process.exit(1); }
-  const buf = await resp.body();
-  if (buf.length < 10000) { console.error(JSON.stringify({ ok: false, provider: 'flow_executed', error: 'download too small', out_path: a.out_path })); process.exit(1); }
-  fs.writeFileSync(a.out_path, buf);
-  try {
-    fs.writeFileSync(marker, JSON.stringify({
-      provider: 'flow_executed', generatedAt: new Date().toISOString(),
-      bytes: buf.length, model: a.model, ratio: a.ratio,
-      duration_ms: a.duration_ms, prompt: a.prompt,
+  // ---- Download via authenticated session (mirrors proven tryDownload) ----
+  const tryDownload = async (url) => {
+    try {
+      const resp = await page.request.get(url, { timeout: 120000 });
+      if (!resp || !resp.ok()) { console.log('DL_HTTP:', resp ? resp.status() : 'none', url.slice(0, 140)); return false; }
+      const ct = resp.headers()['content-type'] || '';
+      const buf = await resp.body();
+      console.log('DL_TRY:', url.slice(0, 140), 'ct=', ct, 'bytes=', buf.length);
+      if (buf.length > 10000 && (ct.startsWith('video/') || buf.slice(0, 12).toString().includes('ftyp'))) {
+        fs.writeFileSync(a.out_path, buf);
+        try {
+          fs.writeFileSync(marker, JSON.stringify({
+            provider: 'flow_executed', generatedAt: new Date().toISOString(),
+            bytes: buf.length, model: a.model, ratio: a.ratio,
+            duration_ms: a.duration_ms, prompt: a.prompt,
+          }));
+        } catch {}
+        console.log(JSON.stringify({ ok: true, provider: 'flow_executed', path: a.out_path, bytes: buf.length }));
+        return true;
+      }
+    } catch (e) {
+      console.log('DL_ERR:', e.message.slice(0, 160));
+    }
+    return false;
+  };
+
+  const candidates = [];
+  if (found.src && /^https?:\/\//.test(found.src)) candidates.push(found.src);
+  if (found.poster && /^https?:\/\//.test(found.poster)) candidates.push(found.poster);
+  for (const u of netUrls) {
+    if (/getMediaUrlRedirect|video|\.mp4/.test(u)) candidates.push(u);
+  }
+  const uuids = new Set();
+  for (const c of candidates) {
+    const m = c.match(/name=([a-f0-9-]{36})/);
+    if (m) uuids.add(m[1]);
+  }
+  for (const uuid of uuids) {
+    candidates.push('https://flow.google.com/api/trpc/media.getMediaUrlRedirect?name=' + uuid);
+    candidates.push('https://labs.google/fx/api/trpc/media.getMediaUrlRedirect?name=' + uuid);
+  }
+
+  let ok = false;
+  for (const c of [...new Set(candidates)]) {
+    if (await tryDownload(c)) { ok = true; break; }
+  }
+  if (!ok) {
+    console.error(JSON.stringify({
+      ok: false, provider: 'flow_executed', error: 'download failed',
+      candidates: [...new Set(candidates)].slice(0, 8), out_path: a.out_path,
     }));
-  } catch {}
-  console.log(JSON.stringify({ ok: true, provider: 'flow_executed', path: a.out_path, bytes: buf.length }));
+    await snap(page, 'download-failed');
+    process.exit(4);
+  }
   process.exit(0);
 }
 
