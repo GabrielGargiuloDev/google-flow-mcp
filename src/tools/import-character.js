@@ -6,7 +6,8 @@ import { detectPageElements } from '../browser/safe-actions.js';
 
 export async function handleImportCharacter(args) {
   const page = getPage();
-  logger.info('Importing character', { name: args.name });
+  const imagePath = args.image_path || args.file_path;
+  logger.info('Importing character', { name: args.name, imagePath });
 
   const charsUrl = page.url().includes('labs.google')
     ? page.url().replace(/\/$/, '') + '/characters'
@@ -26,8 +27,8 @@ export async function handleImportCharacter(args) {
     };
   }
 
-  if (args.image_path) {
-    await fileInput.setInputFiles(args.image_path);
+  if (imagePath) {
+    await fileInput.setInputFiles(imagePath);
     await page.waitForTimeout(2000);
   }
 
@@ -45,7 +46,8 @@ export async function handleImportCharacter(args) {
 
   return {
     status: 'ready_for_confirmation',
-    message: 'Character import setup complete. Manual confirmation needed.',
+    message: 'Character import setup complete. File uploaded; review in Flow before confirming.',
+    imagePath,
     screenshot: await takeScreenshot(page, 'character-import-ready'),
   };
 }
