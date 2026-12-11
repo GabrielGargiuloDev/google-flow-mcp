@@ -3,16 +3,17 @@
 //
 // Mirrors the PROVEN flow-generate-bean.mjs sequence exactly:
 //   1. goto project URL (hold project page; never visit /character/...)
-//   2. capture baseline <video> srcs BEFORE submit
+//   2. capture baseline media (video srcs + tile posters) BEFORE submit
 //   3. open Settings panel -> Video + Ingredients + ratio + Veo 3.1 - Lite + x1
-//   4. attach character tile ("Untitled character" / first character tile)
+//   4. attach the character: upload --character-png via the picker
+//      ("Upload media" -> filechooser -> "Add to prompt") and verify it in
+//      the prompt box; the uploaded image becomes the ingredient
 //   5. type prompt, submit (Start generation)
 //   6. approve credit dialog across frames if shown
-//   7. poll for NEW <video> src (not in baseline) -> download + provenance marker
+//   7. poll for NEW media (video src or tile poster) -> download + marker
 //
 // Args:
-//   --character-png <path>   (accepted; the tile must already exist in project —
-//                              if no character tile found, upload is attempted)
+//   --character-png <path>   PNG uploaded as the generation ingredient
 //   --out-path <path>        destination MP4
 //   --prompt <text>          generation prompt
 //   --duration-ms <n>        target duration (snap 4/6/8/10s)
@@ -63,12 +64,31 @@ function stateText() {
     poster: (v.getAttribute('poster') || '').slice(0, 500),
     w: v.videoWidth, h: v.videoHeight, dur: v.duration,
   }));
+  // Tile posters: finished generations appear as <img alt="Generated video
+  // thumbnail"> entries carrying a poster URL in src/srcset long before any
+  // <video> element exists for them. The poll uses these as the primary
+  // completion signal (the video-src watch alone timed out on a real run
+  // where the tiles had already finished generating).
+  const thumbs = Array.from(document.querySelectorAll('img[alt="Generated video thumbnail"]')).map(im => ({
+    src: (im.getAttribute('src') || '').slice(0, 500),
+    srcset: (im.getAttribute('srcset') || '').slice(0, 1000),
+  }));
   return {
     url: location.href,
     promptText: box ? (box.textContent || '').trim().slice(0, 250) : null,
     videos,
+    thumbs,
     imgs: document.querySelectorAll('img').length,
   };
+}
+
+// Poster URL of a generated-video thumbnail (src wins; else first srcset
+// candidate). Returns '' when the tile carries no usable URL.
+function thumbPoster(t) {
+  if (!t) return '';
+  if (t.src) return t.src;
+  const first = (t.srcset || '').split(',')[0].trim().split(/\s+/)[0];
+  return first || '';
 }
 
 async function main() {
@@ -117,10 +137,12 @@ async function main() {
   await page.goto(projectUrl, { waitUntil: 'networkidle', timeout: 60000 });
   await page.waitForTimeout(5000);
 
-  // ---- Baseline BEFORE submit (mirrors flow-generate-bean.mjs:102) ----
+  // ---- Baseline BEFORE submit (media inventory, mirrors flow-generate-bean.mjs:102) ----
   const baselineState = await page.evaluate(stateText);
   const baselineVideos = new Set(baselineState.videos.map(v => v.src).filter(Boolean));
+  const baselineThumbs = new Set((baselineState.thumbs || []).map(thumbPoster).filter(Boolean));
   console.log('BASELINE_VIDEOS:', JSON.stringify([...baselineVideos]));
+  console.log('BASELINE_THUMBS:', baselineThumbs.size);
   console.log('BASELINE_URL:', baselineState.url);
 
   // ---- Settings FIRST (on the project page where the trigger lives) ----
@@ -164,13 +186,59 @@ async function main() {
   await page.waitForTimeout(1200);
   await snap(page, 'ready');
 
-  // ---- Attach character ingredient (existing tile; mirrors proven flow) ----
+  // ---- Attach OUR character PNG as the ingredient ----
+  // The Bé An proof script attached the first character tile in the project —
+  // correct there because the tile WAS Bé An. For any other character that
+  // silently animates whoever the first tile is (the son came out as his
+  // father). So: upload --character-png through the picker's "Upload media"
+  // button, select the uploaded entry, then Add to prompt. Fall back to the
+  // tile only if the upload path fails.
+  const pngBase = String(a.character_png).split(/[\\/]/).pop();
+  let uploaded = false;
+  try {
+    await clickVisible(page, 'button[aria-label="Add ingredients to the prompt box"]', 'ingredients');
+    await page.waitForTimeout(3000);
+    const fcPromise = page.waitForEvent('filechooser', { timeout: 8000 }).catch(() => null);
+    await clickVisible(page, 'button:has-text("Upload media")', 'upload-media');
+    const fc = await fcPromise;
+    if (fc) {
+      await fc.setFiles(a.character_png);
+      console.log('UPLOADED_PNG:', pngBase);
+      await page.waitForTimeout(5000);
+      // The picker auto-selects the fresh upload (verified by probe):
+      // clicking its entry again is optional. Either way, Add to prompt
+      // must run — gating it on the entry click made the fallback attach
+      // the project's first character tile instead.
+      const picked = await clickVisible(
+        page, `button:has-text("${pngBase}")`, 'uploaded-entry');
+      console.log('UPLOADED_ENTRY_CLICKED:', picked);
+      await page.waitForTimeout(1000);
+      await clickVisible(page, 'button:has-text("Add to prompt")', 'add-to-prompt');
+      await page.waitForTimeout(3000);
+      // Verify the prompt box now holds an image ingredient.
+      const inBox = await page.evaluate(() => {
+        const box = document.querySelector('[contenteditable="true"]');
+        return box ? box.querySelectorAll('img').length : 0;
+      }).catch(() => 0);
+      const hasBtn = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('button')).some(b => (b.getAttribute('aria-label') || '') === 'Ingredient')
+      ).catch(() => false);
+      uploaded = inBox > 0 || hasBtn;
+      console.log('UPLOAD_VERIFY inBox=', inBox, 'hasBtn=', hasBtn);
+    } else {
+      console.log('UPLOAD_FILECHOOSER_NOT_OPENED');
+    }
+  } catch (e) {
+    console.log('UPLOAD_FLOW_ERR:', String(e).slice(0, 160));
+  }
+  console.log('OUR_PNG_ATTACHED:', uploaded);
+  await snap(page, 'after-upload');
+
+  // ---- Fallback: existing character tile (legacy path) ----
   let hasIng = await page.evaluate(() =>
     Array.from(document.querySelectorAll('button')).some(b => (b.getAttribute('aria-label') || '') === 'Ingredient'));
   console.log('INGREDIENT_ATTACHED:', hasIng);
-  if (!hasIng) {
-    await clickVisible(page, 'button[aria-label="Add ingredients to the prompt box"]', 'ingredients');
-    await page.waitForTimeout(3000);
+  if (!hasIng && !uploaded) {
     const tileClicked =
       await clickVisible(page, '[class*="character-tile"]:has-text("Untitled character")', 'char-tile') ||
       await clickVisible(page, '[class*="character-tile"]', 'char-tile-any');
@@ -198,7 +266,7 @@ async function main() {
       b => (b.getAttribute('aria-label') || '') === 'Ingredient');
     return { inBox, chips, hasBtn };
   }).catch(() => ({ inBox: 0, chips: 0, hasBtn: false }));
-  if (!hasIng && !attached.inBox && !attached.chips && !attached.hasBtn) {
+  if (!uploaded && !hasIng && !attached.inBox && !attached.chips && !attached.hasBtn) {
     console.error(JSON.stringify({
       ok: false, provider: 'flow_executed', error: 'ingredient_not_attached',
       detail: `prompt-box imgs=${attached.inBox} chips=${attached.chips} hasBtn=${attached.hasBtn}`,
@@ -237,7 +305,12 @@ async function main() {
   console.log('SUBMITTED');
   await page.waitForTimeout(6000);
 
-  // ---- Poll: approve credit dialog + watch for NEW video src ----
+  // ---- Poll: approve credit dialog + watch for NEW media ----
+  // Primary signal: a NEW "Generated video thumbnail" tile (poster). Flow
+  // finishes a generation as a tile long before any <video> element exists;
+  // a poll that only watches <video> srcs timed out on a real run whose
+  // tiles were already done. The video-src and network watches stay as
+  // fallbacks.
   const deadline = Date.now() + 8 * 60 * 1000;
   let approved = false;
   let found = null;
@@ -266,9 +339,18 @@ async function main() {
         console.log('NEW_VIDEO:', JSON.stringify(found));
         break;
       }
+      const newThumbs = (s.thumbs || []).filter(t => {
+        const p = thumbPoster(t);
+        return p && !baselineThumbs.has(p);
+      });
+      if (newThumbs.length) {
+        found = { src: thumbPoster(newThumbs[0]), poster: thumbPoster(newThumbs[0]), via: 'tile' };
+        console.log('NEW_THUMB:', JSON.stringify(found));
+        break;
+      }
     }
-    // Secondary (after 60s grace): network URL not in baseline. The DOM path
-    // above is preferred; an immediate net hit is usually a preview stream.
+    // Secondary (after 60s grace): network URL not in baseline. The DOM paths
+    // above are preferred; an immediate net hit is usually a preview stream.
     if (tick >= 12) {
       for (const u of netUrls) {
         if (/getMediaUrlRedirect|video|\.mp4/.test(u) && ![...baselineVideos].includes(u)) {
@@ -282,7 +364,8 @@ async function main() {
     if (tick % 6 === 0) {
       const st = await page.evaluate(stateText).catch(() => null);
       console.log('WAITING tick', tick, 'approved=', approved, 'netUrls=', netUrls.size,
-        'url=', st ? st.url : '?', 'videos=', st ? st.videos.length : -1);
+        'url=', st ? st.url : '?', 'videos=', st ? st.videos.length : -1,
+        'thumbs=', st ? (st.thumbs || []).length : -1);
       await snap(page, 'poll-tick-' + tick);
     }
     await page.waitForTimeout(5000);
